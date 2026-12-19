@@ -73,6 +73,14 @@ SPSA (Fishtest 方式) による最適化結果を既定値として反映した
 - `source/eval/nnue/evaluate_nnue.cpp` / `yaneuraou-search.cpp`: **差分連鎖の維持** `ENABLE_ACC_CHAIN_FIX`
   (2026-08-19): `search()` / `qsearch()` の王手局面で `evaluate_with_no_return()` を呼び、
   accumulator の差分計算を途切れさせない。評価値を返さないので探索結果は変わらない。
+- **FT 重みのファイル形式「int8 + ハフマン符号」** (2026-12-19、`nnue_common.h` `read_i8huff_body` / `nnue_feature_transformer.h` `ReadParametersInt8` /
+  `evaluate_nnue.cpp` `ReadHeader`): int8 行のビルドは、従来形式 (int16 の LEB128、ヘッダ version 0x7AF32F16) に加えて、FT 重みを
+  ±127 に切った int8 の canonical Huffman 符号 (最大 12 ビット、2^20 値のチャンクごとに独立、チャンクごとに復号結果の検査和) と |v| > 127 の値の表で持つ形式
+  (重みブロックの magic `COMPRESSED_I8HUFF`、ヘッダ version 0x7AF32F17) を読める。形式の定義は `read_i8huff_body` のコメント。
+  チャンクを複数スレッドで int8 のまま復号するので、int16 の一時領域 (重み数 × 2 バイト) と 1 バイトずつの LEB128 復号が要らない。
+  配布ネットではファイルが 357 MB → 204 MB、isready が約 2.1 秒 → 0.6 秒 (AVX2、8 スレッド復号)。同じネットならどちらの形式から
+  読んでもメモリ上の内容 (重みと残差表) は同一で、評価値・探索は変わらない。従来形式しか読めないビルドは version 不一致で読み込みを拒否する。
+  これに伴い `read_leb_128` を magic の確認と本体 (`read_leb_128_body`) に分け、残差表の 1 行ぶんの構築を `build_fix_row` に切り出した。
 - `ENABLE_FT_TRAFFIC_STAT` (計測用、配布ビルドには含まれない): FT 行の読み書きの内訳カウンタ。
 
 ### 4. 層別の重みスケールと量子化タグ (2026-08-27〜28)

@@ -7,6 +7,13 @@
 #include <algorithm>   // std::min
 #include <cassert>
 #include <cstring>		// std::memcpy()
+#if defined(NNUE_FT_INT8_ROWS)
+#include <atomic>
+#include <cstdint>
+#include <istream>
+#include <thread>
+#include <vector>
+#endif
 
 #include "../../config.h"
 
@@ -60,10 +67,16 @@ namespace Eval::NNUE {
   // Version of the evaluation file
   // 評価関数ファイルのバージョンを表す定数
   constexpr std::uint32_t kVersion = 0x7AF32F16u;
+  // FT 重みを「int8 + ハフマン符号」で持つ形式のファイル (下の read_i8huff_body 参照)。従来形式しか読めないビルドが
+  // このファイルを黙って誤読しないよう、ヘッダのバージョンを変えてある (NNUE_FT_INT8_ROWS のビルドは両方読める)。
+  constexpr std::uint32_t kVersionI8Huff = 0x7AF32F17u;
 
   // LEB128圧縮データを識別するためのmagic string
   constexpr const char        Leb128MagicString[] = "COMPRESSED_LEB128";
   constexpr const std::size_t Leb128MagicStringSize = sizeof(Leb128MagicString) - 1;
+  // int8 + ハフマン符号の重みブロックを識別する magic string (長さは Leb128MagicString と同じ)
+  constexpr const char        I8HuffMagicString[] = "COMPRESSED_I8HUFF";
+  static_assert(sizeof(I8HuffMagicString) == sizeof(Leb128MagicString));
 
   // Constant used in evaluation value calculation
   // 評価値の計算で利用する定数
@@ -161,14 +174,10 @@ namespace Eval::NNUE {
 			  out[i] = read_little_endian<IntType>(stream);
   }
 
-  // signed LEB128で圧縮された整数を読み込む
+  // signed LEB128で圧縮された整数を読み込む (magic string の後ろ = バイト数 + 本体)。
+  // magic string を呼び出し側で読んで形式を判別するときはこちらを直接呼ぶ。
   template<typename IntType>
-  inline void read_leb_128(std::istream& stream, IntType* out, std::size_t count) {
-
-	  // Check the presence of our LEB128 magic string
-	  char leb128MagicString[Leb128MagicStringSize];
-	  stream.read(leb128MagicString, Leb128MagicStringSize);
-	  assert(strncmp(Leb128MagicString, leb128MagicString, Leb128MagicStringSize) == 0);
+  inline void read_leb_128_body(std::istream& stream, IntType* out, std::size_t count) {
 
 	  static_assert(std::is_signed_v<IntType>, "Not implemented for unsigned types");
 
@@ -207,6 +216,175 @@ namespace Eval::NNUE {
 
 	  assert(bytes_left == 0);
   }
+
+  // signed LEB128で圧縮された整数を読み込む
+  template<typename IntType>
+  inline void read_leb_128(std::istream& stream, IntType* out, std::size_t count) {
+
+	  // Check the presence of our LEB128 magic string
+	  char leb128MagicString[Leb128MagicStringSize];
+	  stream.read(leb128MagicString, Leb128MagicStringSize);
+	  assert(strncmp(Leb128MagicString, leb128MagicString, Leb128MagicStringSize) == 0);
+
+	  read_leb_128_body<IntType>(stream, out, count);
+  }
+
+#if defined(NNUE_FT_INT8_ROWS)
+  // ---- int8 + ハフマン符号の FT 重みブロック (2026-12-19) ----
+  // FT 重みは int8 行 (NNUE_FT_INT8_ROWS) としてメモリに置くので、ファイルも int8 で持ち、値の偏り (0 付近に集中) を
+  // ハフマン符号で詰める。LEB128 形式 (1 値 ≈ 1 バイト) に比べてファイルが 4 割強小さくなり、int16 の一時領域と
+  // 1 バイトずつの復号が無くなるのでロードも速い。チャンクごとに独立に復号できるので複数スレッドで読む。
+  //
+  // 形式 (little endian、magic string "COMPRESSED_I8HUFF" の後ろ):
+  //   u32 format (= 1)
+  //   u32 rows, u32 cols                 重み行列の大きさ (行 = 特徴、列 = FT の出力)。列の順はファイル (学習側) の順
+  //   u32 n_big, n_big × { u32 index, i16 value }
+  //                                      int8 に収まらない値 (|value| > 127) の表。index = row × cols + col の昇順。
+  //                                      本体のその位置には ±127 に切った値が入っている
+  //   u8  code_len[256]                  記号 (int8 値を uint8 と見たもの) ごとの符号長。0 = 現れない記号、最大 12。
+  //                                      符号は canonical Huffman (符号長の昇順、同じ長さなら記号の昇順に割り当て)
+  //   u32 chunk_values, u32 n_chunks     1 チャンクの値の数 (最後のチャンクは端数) とチャンク数
+  //   u32 chunk_bytes[n_chunks]          各チャンクのバイト数
+  //   u64 chunk_sum[n_chunks]            各チャンクの復号結果の検査和: 復号した int8 列を 8 バイトずつ little endian の u64 w[i] と見て
+  //                                      (端数は 0 で埋める) Σ w[i] × (2i + 1) を 2^64 を法として取ったもの
+  //   u8  data[]                         チャンクを順に並べたもの。各チャンクはバイト境界から始まるビット列で、
+  //                                      ビットはバイトの下位から詰め、符号は先頭ビットが下位に来る向き (deflate と同じ)
+  struct I8HuffBig { std::uint32_t index; std::int16_t value; };
+
+  // magic string の後ろを読んで out[rows × cols] に int8 値を復号する。|value| > 127 の表は big に返す。
+  // 形式が合わない・壊れているときは false。
+  inline bool read_i8huff_body(std::istream& stream, std::int8_t* out, std::size_t rows, std::size_t cols,
+                               std::vector<I8HuffBig>& big) {
+	  constexpr int kMaxLen = 12;
+	  const std::size_t total = rows * cols;
+
+	  if (read_little_endian<std::uint32_t>(stream) != 1) return false;
+	  if (read_little_endian<std::uint32_t>(stream) != rows) return false;
+	  if (read_little_endian<std::uint32_t>(stream) != cols) return false;
+	  const std::uint32_t n_big = read_little_endian<std::uint32_t>(stream);
+	  if (!stream || n_big > (1u << 20)) return false;
+	  big.resize(n_big);
+	  for (auto& b : big) {
+		  b.index = read_little_endian<std::uint32_t>(stream);
+		  b.value = read_little_endian<std::int16_t>(stream);
+	  }
+
+	  std::uint8_t len[256];
+	  stream.read(reinterpret_cast<char*>(len), sizeof(len));
+	  const std::uint32_t chunk_values = read_little_endian<std::uint32_t>(stream);
+	  const std::uint32_t n_chunks     = read_little_endian<std::uint32_t>(stream);
+	  if (!stream || chunk_values == 0 || std::size_t(n_chunks) != (total + chunk_values - 1) / chunk_values) return false;
+
+	  // 復号表: 下位 kMaxLen ビット → (記号, 符号長)。符号が完全 (Kraft 和 = 1) でなければ壊れたファイル。
+	  // 記号 0x80 (= −128) は int8 行の番兵に使うので本体には現れてはいけない。
+	  std::uint32_t bl_count[kMaxLen + 1] = {}, next_code[kMaxLen + 2] = {};
+	  std::uint32_t kraft = 0;
+	  for (int s = 0; s < 256; ++s) {
+		  if (len[s] > kMaxLen) return false;
+		  if (len[s]) { ++bl_count[len[s]]; kraft += 1u << (kMaxLen - len[s]); }
+	  }
+	  if (kraft != (1u << kMaxLen) || len[0x80] != 0) return false;
+	  for (int l = 1; l <= kMaxLen; ++l)
+		  next_code[l + 1] = (next_code[l] + bl_count[l]) << 1;
+	  std::vector<std::uint16_t> tab(std::size_t(1) << kMaxLen);
+	  for (int s = 0; s < 256; ++s) {
+		  const int l = len[s];
+		  if (!l) continue;
+		  const std::uint32_t code = next_code[l]++;
+		  std::uint32_t rev = 0;
+		  for (int k = 0; k < l; ++k) rev |= ((code >> k) & 1u) << (l - 1 - k);
+		  for (std::uint32_t k = rev; k < (1u << kMaxLen); k += 1u << l)
+			  tab[k] = std::uint16_t(s | (l << 8));
+	  }
+
+	  std::vector<std::uint32_t> csize(n_chunks);
+	  std::vector<std::size_t>   coff(std::size_t(n_chunks) + 1);
+	  coff[0] = 0;
+	  for (std::uint32_t c = 0; c < n_chunks; ++c) {
+		  csize[c] = read_little_endian<std::uint32_t>(stream);
+		  coff[c + 1] = coff[c] + csize[c];
+	  }
+	  std::vector<std::uint64_t> csum(n_chunks);
+	  for (std::uint32_t c = 0; c < n_chunks; ++c)
+		  csum[c] = read_little_endian<std::uint64_t>(stream);
+	  if (!stream || coff[n_chunks] > total * 2) return false;
+
+	  // 本体を丸ごと読む。末尾の 16 バイトはビット読みの先読み用の余白。
+	  std::vector<std::uint8_t> data(coff[n_chunks] + 16);
+	  stream.read(reinterpret_cast<char*>(data.data()), std::streamsize(coff[n_chunks]));
+	  if (!stream) return false;
+	  const std::uint8_t* const limit = data.data() + coff[n_chunks] + 8;   // ここまでは 8 バイト読める
+
+	  std::atomic<std::uint32_t> next_chunk{0};
+	  std::atomic<bool>          ok{true};
+	  auto work = [&]() {
+		  const std::uint16_t* const t = tab.data();
+		  for (;;) {
+			  const std::uint32_t c = next_chunk.fetch_add(1);
+			  if (c >= n_chunks) break;
+			  const std::uint8_t* const p0 = data.data() + coff[c];
+			  const std::uint8_t* p = p0;
+			  const std::size_t begin = std::size_t(c) * chunk_values;
+			  const std::size_t n = std::min<std::size_t>(chunk_values, total - begin);
+			  std::int8_t* o = out + begin;
+			  std::uint64_t buf = 0;
+			  unsigned bits = 0;
+			  std::size_t i = 0;
+			  bool good = true;
+			  // 56 ビット以上に補充して 4 記号 (最大 48 ビット) をまとめて復号する
+			  for (; i + 4 <= n; i += 4) {
+				  if (p > limit) { good = false; break; }
+				  std::uint64_t x;
+				  std::memcpy(&x, p, 8);
+				  buf |= x << bits;
+				  p += (63 - bits) >> 3;
+				  bits |= 56;
+				  for (int k = 0; k < 4; ++k) {
+					  const std::uint16_t e = t[buf & ((1u << kMaxLen) - 1)];
+					  o[i + k] = static_cast<std::int8_t>(e & 0xff);
+					  buf >>= (e >> 8);
+					  bits -= (e >> 8);
+				  }
+			  }
+			  for (; good && i < n; ++i) {
+				  if (p > limit) { good = false; break; }
+				  std::uint64_t x;
+				  std::memcpy(&x, p, 8);
+				  buf |= x << bits;
+				  p += (63 - bits) >> 3;
+				  bits |= 56;
+				  const std::uint16_t e = t[buf & ((1u << kMaxLen) - 1)];
+				  o[i] = static_cast<std::int8_t>(e & 0xff);
+				  buf >>= (e >> 8);
+				  bits -= (e >> 8);
+			  }
+			  // 壊れたファイルの検出: 使ったビット数がチャンクのバイト数と合うことと、復号結果の検査和
+			  const std::size_t used_bits = std::size_t(p - p0) * 8 - bits;
+			  if (!good || (used_bits + 7) / 8 != csize[c]) { ok = false; continue; }
+			  std::uint64_t sum = 0;
+			  std::size_t j = 0;
+			  for (; j + 8 <= n; j += 8) {
+				  std::uint64_t w;
+				  std::memcpy(&w, o + j, 8);
+				  sum += w * (2 * std::uint64_t(j / 8) + 1);
+			  }
+			  if (j < n) {
+				  std::uint64_t w = 0;
+				  std::memcpy(&w, o + j, n - j);
+				  sum += w * (2 * std::uint64_t(j / 8) + 1);
+			  }
+			  if (sum != csum[c]) ok = false;
+		  }
+	  };
+	  unsigned n_threads = std::thread::hardware_concurrency();
+	  n_threads = std::max(1u, std::min({n_threads, 8u, unsigned(n_chunks)}));
+	  std::vector<std::thread> threads;
+	  for (unsigned k = 1; k < n_threads; ++k) threads.emplace_back(work);
+	  work();
+	  for (auto& th : threads) th.join();
+	  return ok.load();
+  }
+#endif  // defined(NNUE_FT_INT8_ROWS)
 } // namespace Eval::NNUE
 } // namespace YaneuraOu
 

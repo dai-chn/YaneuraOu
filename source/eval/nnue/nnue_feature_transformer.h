@@ -443,12 +443,9 @@ class FeatureTransformer {
 		++load_generation_;   // 重みが変わるので各スレッドの accumulator キャッシュを無効化する
 #endif
 #if defined(NNUE_FT_INT8_ROWS)
-		// int16 で読んで並び替えてから int8 へ落とす (一時領域 kWeightsCount × 2 B)
-		std::vector<WeightType> wtmp(kWeightsCount);
-		WeightType* const wdst = wtmp.data();
+		return ReadParametersInt8(stream);
 #else
 		[[maybe_unused]] WeightType* const wdst = weights_;
-#endif
 #if defined(NNUE_FT_PAIRWISE)
 		// exp013 arm3 pairwise: trainer は SavedFormat::quantise::<i16> = raw little-endian を出力。
 		// SFNNwoPSQT の LEB128 形式とは異なるため、pairwise は標準 CReLU と同じ raw 読み出し。
@@ -470,17 +467,95 @@ class FeatureTransformer {
 #if defined(VECTOR)
 		permute_weights(inverse_order_packs, wdst);
 #endif
-#if !defined(NNUE_FT_INT8_ROWS)
 		scale_weights(true);
-#endif
 #else
 		for (std::size_t i = 0; i < kHalfDimensions; ++i) biases_[i] = read_little_endian<BiasType>(stream);
 		for (std::size_t i = 0; i < kHalfDimensions * kInputDimensions; ++i)
 			wdst[i] = read_little_endian<WeightType>(stream);
 #endif
+		return !stream.fail() ? Tools::ResultCode::Ok : Tools::ResultCode::FileReadError;
+#endif  // !defined(NNUE_FT_INT8_ROWS)
+	}
+
 #if defined(NNUE_FT_INT8_ROWS)
-		if (!stream.fail()) {
-			// nn.bin の値 (w×127) をそのまま int8 に。|v| > 127 は clip し、差分を残差表に (配布ネットでは 357M 個のうち 6,900 個 = 0.002%)。
+	// 残差表に 1 行ぶんを積む。row = その行の本当の値 (int16、メモリ上の列順)。|v| > 127 の要素があれば、行の先頭要素を
+	// 番兵 −128 にして、先頭要素の本当の値との差を col 0 の残差として先に積み、続けて各要素の clip 分を積む。
+	// 表があふれたら false。
+	bool build_fix_row(IndexType r, const WeightType* row) {
+		const std::size_t base = row_off(r);
+		bool any = false;
+		for (IndexType c = 0; c < kHalfDimensions; ++c) {
+			const int v = row[c];
+			if (v > 127 || v < -127) {
+				if (n_fix_ + 2 > kMaxFix || n_fix_rows_ >= kMaxFixRows) {
+					std::fprintf(stderr, "Error! NNUE_FT_INT8_ROWS: residual table overflow (rows %u, entries %u)\n", n_fix_rows_, n_fix_);
+					return false;
+				}
+				if (!any) {
+					any = true;
+					fix_idx_[r] = n_fix_rows_; fix_start_[n_fix_rows_] = n_fix_; ++n_fix_rows_;
+					const int v0 = row[0];
+					fix_[n_fix_++] = FixEntry{std::uint16_t(0), std::int16_t(v0 - int(kFixSentinel))};
+					weights_[base] = kFixSentinel;
+					if (c == 0) continue;   // col 0 の残差は上で (clip 分も込みで) 積んだ
+				}
+				fix_[n_fix_++] = FixEntry{std::uint16_t(c), std::int16_t(v - (v > 127 ? 127 : -127))};
+			}
+		}
+		return true;
+	}
+
+	// int8 行版の並び替え。order_fn は int16 の配列を uint64 (= 4 要素) 単位で入れ替える関数で、動くのは常に
+	// 隣り合う 2 個 (= 8 要素のブロック) なので、そのブロックの置換を求めて int8 行 (uint64 = 8 要素) に同じ置換を掛ける。
+	// バイアス (int16) は従来どおり order_fn をそのまま掛ける。
+	void permute_weights_int8(void (*order_fn)(uint64_t*)) {
+#if defined(USE_AVX512)
+		constexpr IndexType di = 16;
+#else
+		constexpr IndexType di = 8;
+#endif
+		uint64_t* b = reinterpret_cast<uint64_t*>(&biases_[0]);
+		for (IndexType i = 0; i < kHalfDimensions * sizeof(BiasType) / sizeof(uint64_t); i += di)
+			order_fn(&b[i]);
+
+		uint64_t id[16];
+		for (IndexType k = 0; k < 16; ++k) id[k] = k;
+		order_fn(id);   // id[k] = 位置 k に来る元の uint64 の番号
+		constexpr IndexType nb = di / 2;
+		IndexType blk[8];
+		for (IndexType k = 0; k < nb; ++k) {
+			ASSERT_LV1(id[2 * k] % 2 == 0 && id[2 * k + 1] == id[2 * k] + 1);
+			blk[k] = IndexType(id[2 * k] / 2);
+		}
+		for (IndexType j = 0; j < kInputDimensions; ++j) {
+			RowType* const w = &weights_[row_off(j)];
+			for (IndexType i = 0; i < kHalfDimensions; i += nb * 8) {
+				uint64_t t[8];
+				std::memcpy(t, w + i, nb * 8);
+				for (IndexType k = 0; k < nb; ++k)
+					std::memcpy(w + i + k * 8, &t[blk[k]], 8);
+			}
+		}
+	}
+
+	// int8 行ビルドの読み込み。重みブロックは magic string で形式を判別する:
+	//   COMPRESSED_LEB128 = 従来形式 (int16 を LEB128)。int16 の一時領域に読んで並び替えてから int8 へ落とす。
+	//   COMPRESSED_I8HUFF = int8 + ハフマン符号 (nnue_common.h)。int8 のまま weights_ へ復号してから並び替える。
+	// どちらの形式でも、同じネットならメモリ上の内容 (weights_ と残差表) は同一になる。
+	Tools::Result ReadParametersInt8(std::istream& stream) {
+		read_leb_128<BiasType>(stream, biases_, kHalfDimensions);
+		char magic[Leb128MagicStringSize];
+		stream.read(magic, sizeof(magic));
+		if (stream.fail()) return Tools::ResultCode::FileReadError;
+		n_fix_rows_ = 0; n_fix_ = 0;
+
+		if (std::memcmp(magic, Leb128MagicString, sizeof(magic)) == 0) {
+			// int16 で読んで並び替えてから int8 へ落とす (一時領域 kWeightsCount × 2 B)
+			std::vector<WeightType> wtmp(kWeightsCount);
+			read_leb_128_body<WeightType>(stream, wtmp.data(), kWeightsCount);
+			permute_weights(inverse_order_packs, wtmp.data());
+			if (stream.fail()) return Tools::ResultCode::FileReadError;
+			// nn.bin の値 (w×127) をそのまま int8 に。|v| > 127 は clip し、差分を残差表に (配布ネットでは 357M 個のうち数千個)。
 			std::size_t clipped = 0;
 			for (std::size_t i = 0; i < kWeightsCount; ++i) {
 				const int v = wtmp[i];
@@ -488,41 +563,65 @@ class FeatureTransformer {
 				clipped += std::size_t(c != v);
 				weights_[i] = static_cast<RowType>(c);
 			}
-			n_fix_rows_ = 0; n_fix_ = 0;
-			for (IndexType r = 0; r < kInputDimensions; ++r) {
-				const std::size_t base = row_off(r);
-				const IndexType width = kHalfDimensions;
-				bool any = false;
-				for (IndexType c = 0; c < width; ++c) {
-					const int v = wtmp[base + c];
-					if (v > 127 || v < -127) {
-						if (n_fix_ + 2 > kMaxFix || n_fix_rows_ >= kMaxFixRows) {
-							std::fprintf(stderr, "Error! NNUE_FT_INT8_ROWS: residual table overflow (rows %u, entries %u)\n", n_fix_rows_, n_fix_);
-							return Tools::ResultCode::FileReadError;
-						}
-						if (!any) {
-							// この行は残差あり: 先頭要素を番兵 −128 にし、その本当の値 v0 (clip 済み) との差を col 0 の残差として先に積む
-							any = true;
-							fix_idx_[r] = n_fix_rows_; fix_start_[n_fix_rows_] = n_fix_; ++n_fix_rows_;
-							const int v0 = wtmp[base];
-							const int c0 = v0 > 127 ? 127 : (v0 < -127 ? -127 : v0);
-							fix_[n_fix_++] = FixEntry{std::uint16_t(0), std::int16_t(v0 - int(kFixSentinel))};
-							weights_[base] = kFixSentinel;
-							if (c == 0) continue;   // col 0 の残差は上で (clip 分も込みで) 積んだ
-							(void)c0;
-						}
-						fix_[n_fix_++] = FixEntry{std::uint16_t(c), std::int16_t(v - (v > 127 ? 127 : -127))};
-					}
-				}
-			}
+			for (IndexType r = 0; r < kInputDimensions; ++r)
+				if (!build_fix_row(r, &wtmp[row_off(r)]))
+					return Tools::ResultCode::FileReadError;
 			fix_start_[n_fix_rows_] = n_fix_;
 			if (clipped)
 				std::fprintf(stderr, "NNUE_FT_INT8_ROWS: %llu of %llu weights beyond [-127, 127] -> int8 + residual table (%u rows)\n",
 				             (unsigned long long)clipped, (unsigned long long)kWeightsCount, n_fix_rows_);
 		}
+		else if (std::memcmp(magic, I8HuffMagicString, sizeof(magic)) == 0) {
+			std::vector<I8HuffBig> big;
+			if (!read_i8huff_body(stream, weights_, kInputDimensions, kHalfDimensions, big))
+				return Tools::ResultCode::FileReadError;
+			permute_weights_int8(inverse_order_packs);
+
+			// ファイルの列 → メモリ上の列 (並び替え後) の写像
+			alignas(kCacheLineSize) WeightType idrow[kHalfDimensions];
+			for (IndexType c = 0; c < kHalfDimensions; ++c) idrow[c] = static_cast<WeightType>(c);
+			{
+#if defined(USE_AVX512)
+				constexpr IndexType di = 16;
+#else
+				constexpr IndexType di = 8;
 #endif
+				uint64_t* w = reinterpret_cast<uint64_t*>(idrow);
+				for (IndexType i = 0; i < kHalfDimensions * sizeof(WeightType) / sizeof(uint64_t); i += di)
+					inverse_order_packs(&w[i]);
+			}
+			std::vector<IndexType> pos_of(kHalfDimensions);
+			for (IndexType pos = 0; pos < kHalfDimensions; ++pos) pos_of[IndexType(idrow[pos])] = pos;
+
+			// |v| > 127 の表 (index 昇順) を行ごとにまとめ、その行の本当の値を作って残差表に積む
+			std::vector<WeightType> row(kHalfDimensions);
+			std::size_t i = 0;
+			while (i < big.size()) {
+				const std::size_t r = big[i].index / kHalfDimensions;
+				if (r >= kInputDimensions || (i > 0 && big[i].index <= big[i - 1].index))
+					return Tools::ResultCode::FileReadError;
+				const std::size_t base = row_off(IndexType(r));
+				for (IndexType c = 0; c < kHalfDimensions; ++c) row[c] = weights_[base + c];
+				for (; i < big.size() && big[i].index / kHalfDimensions == r; ++i) {
+					if (i > 0 && big[i].index <= big[i - 1].index) return Tools::ResultCode::FileReadError;
+					const IndexType pos = pos_of[big[i].index % kHalfDimensions];
+					const int v = big[i].value;
+					// 本体のその位置は ±127 に切った値のはず
+					if (!(v > 127 || v < -127) || row[pos] != (v > 127 ? 127 : -127))
+						return Tools::ResultCode::FileReadError;
+					row[pos] = static_cast<WeightType>(v);
+				}
+				if (!build_fix_row(IndexType(r), row.data()))
+					return Tools::ResultCode::FileReadError;
+			}
+			fix_start_[n_fix_rows_] = n_fix_;
+		}
+		else
+			return Tools::ResultCode::FileMismatch;
+
 		return !stream.fail() ? Tools::ResultCode::Ok : Tools::ResultCode::FileReadError;
 	}
+#endif  // defined(NNUE_FT_INT8_ROWS)
 
 	// Write network parameters
 	// パラメータを書き込む

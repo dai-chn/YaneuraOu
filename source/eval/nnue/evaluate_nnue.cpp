@@ -636,7 +636,12 @@ namespace {
 		if (!stream) return Tools::ResultCode::FileReadError;
 		if (version_out)
 			*version_out = version;
-        if (version != kVersion) {
+        // 📝 kVersionI8Huff = FT 重みが int8 + ハフマン符号の形式 (nnue_common.h)。int8 行のビルドだけが読める。
+        if (version != kVersion
+#if defined(NNUE_FT_INT8_ROWS)
+            && version != kVersionI8Huff
+#endif
+            ) {
 			sync_cout << "info string NNUE header version mismatch: expected " << kVersion
 				<< " got " << version << sync_endl;
 			return Tools::ResultCode::FileMismatch;
